@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke test (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build (DLL, EXE, icon, shortcut, sample previews)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          & .\build.ps1 -Preview
+
+      - name: Verify outputs and smoke test the EXE
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'bin\BatteryWattTray.dll',
+            'bin\BatteryWattTray.exe',
+            'bin\app.ico',
+            'BatteryWattTray.lnk',
+            'bin\preview\popup_discharge.png',
+            'bin\preview\popup_charge.png',
+            'bin\preview\widget_back0.png'
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "Missing build output: $f" }
+          }
+
+          # Headless smoke test: the EXE renders the sample previews and exits with code 0.
+          $smoke = Join-Path $env:RUNNER_TEMP 'bwt-ci-smoke'
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          $p = Start-Process -FilePath '.\bin\BatteryWattTray.exe' -ArgumentList '--preview', $smoke -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "BatteryWattTray.exe --preview failed with exit code $($p.ExitCode)" }
+          $pngs = @(Get-ChildItem -LiteralPath $smoke -Filter *.png)
+          if ($pngs.Count -lt 5) { throw "Smoke test produced only $($pngs.Count) PNG file(s)." }
+
+          Write-Host "Build outputs:"
+          Get-ChildItem -Path 'bin\BatteryWattTray.*', 'bin\app.ico' | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host "Smoke test previews: $($pngs.Count) PNG file(s) generated."
+
+      - name: Ensure Inno Setup 6
+        id: inno
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-Iscc {
+            $candidates = @()
+            $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+            $pf = [Environment]::GetFolderPath('ProgramFiles')
+            $lad = [Environment]::GetFolderPath('LocalApplicationData')
+            if ($pf86) { $candidates += (Join-Path $pf86 'Inno Setup 6\ISCC.exe') }
+            if ($pf) { $candidates += (Join-Path $pf 'Inno Setup 6\ISCC.exe') }
+            if ($lad) { $candidates += (Join-Path $lad 'Programs\Inno Setup 6\ISCC.exe') }
+            foreach ($c in $candidates) {
+              if (Test-Path -LiteralPath $c) { return $c }
+            }
+            $cmd = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found; installing with Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Chocolatey failed to install Inno Setup 6 (exit $LASTEXITCODE)." }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) could not be located after installation.' }
+          Write-Host "ISCC: $iscc"
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Build installer (Inno Setup validation)
+        shell: powershell
+        env:
+          ISCC_PATH: ${{ steps.inno.outputs.iscc }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          & .\scripts\build-installer.ps1 -Version '0.0.0' -Iscc $env:ISCC_PATH
+          $setup = '.\dist\BatteryWattTray-Setup-0.0.0.exe'
+          if (-not (Test-Path -LiteralPath $setup)) { throw 'Installer output was not created.' }
+          Get-Item -LiteralPath $setup | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: batterywatttray-build
+          path: |
+            bin/BatteryWattTray.dll
+            bin/BatteryWattTray.exe
+            bin/app.ico
+            bin/preview/*.png
+            dist/BatteryWattTray-Setup-0.0.0.exe
+          if-no-files-found: error
+          retention-days: 14

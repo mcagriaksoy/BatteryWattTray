@@ -1,0 +1,199 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to build and publish (e.g. v1.0.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, sign (optional), package and release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
+      SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve version from tag
+        id: ver
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $m = [regex]::Match($tag, '^v(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z][0-9A-Za-z.-]*)?$')
+          if (-not $m.Success) {
+            throw "Tag '$tag' is not a valid release tag (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)."
+          }
+          $version = '{0}.{1}.{2}' -f $m.Groups[1].Value, $m.Groups[2].Value, $m.Groups[3].Value
+          $prerelease = $m.Groups[4].Success
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          "prerelease=$($prerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+          Write-Host "Tag: $tag -> version: $version, prerelease: $prerelease"
+
+      - name: Build (DLL, EXE, icon, shortcut)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          & .\build.ps1
+
+      - name: Verify outputs and smoke test the EXE
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('bin\BatteryWattTray.dll', 'bin\BatteryWattTray.exe', 'bin\app.ico', 'BatteryWattTray.lnk')) {
+            if (-not (Test-Path -LiteralPath $f)) { throw "Missing build output: $f" }
+          }
+          $smoke = Join-Path $env:RUNNER_TEMP 'bwt-release-smoke'
+          if (Test-Path -LiteralPath $smoke) { Remove-Item -LiteralPath $smoke -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          $p = Start-Process -FilePath '.\bin\BatteryWattTray.exe' -ArgumentList '--preview', $smoke -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "BatteryWattTray.exe --preview failed with exit code $($p.ExitCode)" }
+          $pngs = @(Get-ChildItem -LiteralPath $smoke -Filter *.png)
+          if ($pngs.Count -lt 5) { throw "Smoke test produced only $($pngs.Count) PNG file(s)." }
+          Write-Host "Smoke test OK ($($pngs.Count) PNGs)."
+
+      - name: Sign EXE (optional)
+        if: ${{ env.SIGNING_PFX_BASE64 != '' && env.SIGNING_PFX_PASSWORD != '' }}
+        shell: powershell
+        env:
+          SIGNING_TIMESTAMP_URL: ${{ secrets.SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          $pfx = Join-Path $env:RUNNER_TEMP 'bwt-signing-exe.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $ts = $env:SIGNING_TIMESTAMP_URL
+            if (-not $ts) { $ts = 'http://timestamp.digicert.com' }
+            & .\scripts\sign.ps1 -Path '.\bin\BatteryWattTray.exe' -PfxPath $pfx -PfxPassword $env:SIGNING_PFX_PASSWORD -TimestampUrl $ts
+          }
+          finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Ensure Inno Setup 6
+        id: inno
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Find-Iscc {
+            $candidates = @()
+            $pf86 = [Environment]::GetFolderPath('ProgramFilesX86')
+            $pf = [Environment]::GetFolderPath('ProgramFiles')
+            $lad = [Environment]::GetFolderPath('LocalApplicationData')
+            if ($pf86) { $candidates += (Join-Path $pf86 'Inno Setup 6\ISCC.exe') }
+            if ($pf) { $candidates += (Join-Path $pf 'Inno Setup 6\ISCC.exe') }
+            if ($lad) { $candidates += (Join-Path $lad 'Programs\Inno Setup 6\ISCC.exe') }
+            foreach ($c in $candidates) {
+              if (Test-Path -LiteralPath $c) { return $c }
+            }
+            $cmd = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
+            if ($cmd) { return $cmd.Source }
+            return $null
+          }
+          $iscc = Find-Iscc
+          if (-not $iscc) {
+            Write-Host 'Inno Setup 6 not found; installing with Chocolatey...'
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Chocolatey failed to install Inno Setup 6 (exit $LASTEXITCODE)." }
+            $iscc = Find-Iscc
+          }
+          if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) could not be located after installation.' }
+          Write-Host "ISCC: $iscc"
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Build installer (Inno Setup)
+        id: installer
+        shell: powershell
+        env:
+          ISCC_PATH: ${{ steps.inno.outputs.iscc }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          & .\scripts\build-installer.ps1 -Version '${{ steps.ver.outputs.version }}' -Iscc $env:ISCC_PATH
+          "found=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding ascii
+
+      - name: Sign installer (optional)
+        if: ${{ steps.installer.outputs.found == 'true' && env.SIGNING_PFX_BASE64 != '' && env.SIGNING_PFX_PASSWORD != '' }}
+        shell: powershell
+        env:
+          SIGNING_TIMESTAMP_URL: ${{ secrets.SIGNING_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+          $pfx = Join-Path $env:RUNNER_TEMP 'bwt-signing-setup.pfx'
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGNING_PFX_BASE64))
+            $ts = $env:SIGNING_TIMESTAMP_URL
+            if (-not $ts) { $ts = 'http://timestamp.digicert.com' }
+            $setup = ".\dist\BatteryWattTray-Setup-${{ steps.ver.outputs.version }}.exe"
+            & .\scripts\sign.ps1 -Path $setup -PfxPath $pfx -PfxPassword $env:SIGNING_PFX_PASSWORD -TimestampUrl $ts
+          }
+          finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Package portable ZIP and checksums
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.ver.outputs.version }}'
+          $portable = 'dist\portable'
+          if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $portable | Out-Null
+          Copy-Item -Path 'bin\BatteryWattTray.exe' -Destination $portable
+          Copy-Item -Path 'README.md', 'LICENSE', 'PRIVACY.md', 'THIRD-PARTY-NOTICES.md' -Destination $portable
+          $zip = "dist\BatteryWattTray-$version-portable.zip"
+          if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zip
+          Remove-Item -LiteralPath $portable -Recurse -Force
+
+          $files = @($zip)
+          if ('${{ steps.installer.outputs.found }}' -eq 'true') {
+            $files += "dist\BatteryWattTray-Setup-$version.exe"
+          }
+          $lines = foreach ($f in $files) {
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant(), (Split-Path $f -Leaf)
+          }
+          $lines | Out-File -FilePath 'dist\SHA256SUMS.txt' -Encoding ascii
+          Get-Content -LiteralPath 'dist\SHA256SUMS.txt' | Write-Host
+
+      - name: Create GitHub Release
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $version = '${{ steps.ver.outputs.version }}'
+          $files = @("dist\BatteryWattTray-$version-portable.zip", 'dist\SHA256SUMS.txt')
+          if ('${{ steps.installer.outputs.found }}' -eq 'true') {
+            $files += "dist\BatteryWattTray-Setup-$version.exe"
+          }
+          $ghArgs = @(
+            'release', 'create', $tag,
+            '--title', "BatteryWattTray $version",
+            '--generate-notes',
+            '--verify-tag'
+          )
+          if ('${{ steps.ver.outputs.prerelease }}' -eq 'true') { $ghArgs += '--prerelease' }
+          $ghArgs += $files
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
