@@ -28,10 +28,17 @@ jobs:
       WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          fetch-depth: 0
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:TAG
+          $url = ($env:GITHUB_SERVER_URL -replace '^https://', "https://x-access-token:$($env:GH_TOKEN)@") + "/$($env:GITHUB_REPOSITORY).git"
+          git init --object-format=sha256 .
+          git remote add origin $url
+          git fetch --tags origin "refs/tags/${tag}:refs/tags/${tag}"
+          git checkout --detach "refs/tags/${tag}"
 
       - name: Resolve version from tag
         id: ver
