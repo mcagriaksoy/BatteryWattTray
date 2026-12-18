@@ -27,6 +27,15 @@ namespace BatteryWattTray
             public int Y;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
         [DllImport("kernel32.dll", SetLastError = true)]
         public static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
 
@@ -111,6 +120,9 @@ namespace BatteryWattTray
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
         public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
         public const uint SWP_NOSIZE = 0x0001;

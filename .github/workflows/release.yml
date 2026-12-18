@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   release:
@@ -23,6 +25,7 @@ jobs:
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
       SIGNING_PFX_BASE64: ${{ secrets.SIGNING_PFX_BASE64 }}
       SIGNING_PFX_PASSWORD: ${{ secrets.SIGNING_PFX_PASSWORD }}
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -51,7 +54,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-          & .\build.ps1
+          & .\build.ps1 -Version '${{ steps.ver.outputs.version }}'
 
       - name: Verify outputs and smoke test the EXE
         shell: powershell
@@ -159,13 +162,16 @@ jobs:
           if (Test-Path -LiteralPath $portable) { Remove-Item -LiteralPath $portable -Recurse -Force }
           New-Item -ItemType Directory -Force -Path $portable | Out-Null
           Copy-Item -Path 'bin\BatteryWattTray.exe' -Destination $portable
-          Copy-Item -Path 'README.md', 'LICENSE', 'PRIVACY.md', 'THIRD-PARTY-NOTICES.md' -Destination $portable
+          Copy-Item -Path 'README.md', 'LICENSE' -Destination $portable
           $zip = "dist\BatteryWattTray-$version-portable.zip"
           if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
           Compress-Archive -Path (Join-Path $portable '*') -DestinationPath $zip
           Remove-Item -LiteralPath $portable -Recurse -Force
 
-          $files = @($zip)
+          $standaloneExe = 'dist\BatteryWattTray.exe'
+          Copy-Item -Path 'bin\BatteryWattTray.exe' -Destination $standaloneExe -Force
+
+          $files = @($standaloneExe, $zip)
           if ('${{ steps.installer.outputs.found }}' -eq 'true') {
             $files += "dist\BatteryWattTray-Setup-$version.exe"
           }
@@ -175,6 +181,14 @@ jobs:
           $lines | Out-File -FilePath 'dist\SHA256SUMS.txt' -Encoding ascii
           Get-Content -LiteralPath 'dist\SHA256SUMS.txt' | Write-Host
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/BatteryWattTray.exe
+            dist/BatteryWattTray-*-portable.zip
+            dist/BatteryWattTray-Setup-*.exe
+
       - name: Create GitHub Release
         shell: powershell
         env:
@@ -183,7 +197,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $tag = $env:TAG
           $version = '${{ steps.ver.outputs.version }}'
-          $files = @("dist\BatteryWattTray-$version-portable.zip", 'dist\SHA256SUMS.txt')
+          $files = @('dist\BatteryWattTray.exe', "dist\BatteryWattTray-$version-portable.zip", 'dist\SHA256SUMS.txt')
           if ('${{ steps.installer.outputs.found }}' -eq 'true') {
             $files += "dist\BatteryWattTray-Setup-$version.exe"
           }
@@ -197,3 +211,12 @@ jobs:
           $ghArgs += $files
           & gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+
+      - name: Submit update to Winget (optional)
+        if: ${{ env.WINGET_TOKEN != '' && steps.ver.outputs.prerelease != 'true' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: mcagriaksoy.BatteryWattTray
+          version: ${{ steps.ver.outputs.version }}
+          installers-regex: 'BatteryWattTray-Setup-.*\.exe$'
+          token: ${{ env.WINGET_TOKEN }}

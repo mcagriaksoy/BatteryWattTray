@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Mehmet C. Aksoy
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-param([switch]$Run, [switch]$Preview, [switch]$Quiet, [switch]$NoExe)
+param([switch]$Run, [switch]$Preview, [switch]$Quiet, [switch]$NoExe, [string]$Version = "0.1.0")
 # Builds BatteryWattTray with the C# compiler that ships with .NET Framework 4.x (no SDK needed).
 #   bin\BatteryWattTray.dll -> loaded by run.ps1 (works even when Smart App Control blocks unsigned .exe)
 #   bin\BatteryWattTray.exe -> classic executable for machines without Smart App Control
@@ -22,6 +22,15 @@ $exe = Join-Path $outDir "BatteryWattTray.exe"
 $ico = Join-Path $outDir "app.ico"
 $manifest = Join-Path $root "app.manifest"
 $sources = @(Get-ChildItem (Join-Path $root "src") -Filter "*.cs" | ForEach-Object { $_.FullName })
+$verParts = ($Version -replace '[^0-9.]', '').Split('.') | Where-Object { $_ -ne '' }
+$v4 = "{0}.{1}.{2}.0" -f ($verParts + @('0','0','0'))[0..2]
+$verFile = Join-Path $outDir "VersionInfo.cs"
+@"
+using System.Reflection;
+[assembly: AssemblyVersion("$v4")]
+[assembly: AssemblyFileVersion("$v4")]
+"@ | Set-Content -Path $verFile -Encoding UTF8
+$sources += $verFile
 $refs = @(
     "System.dll",
     "System.Core.dll",

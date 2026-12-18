@@ -41,7 +41,7 @@ namespace BatteryWattTray
         private string _trayTip = "";
         private float _scale = 1f;
         private int _tick;
-        private bool _rdpSuppressed;
+        private bool _suppressed;
         private static readonly Dictionary<int, string> _procNames = new Dictionary<int, string>();
         private bool _exiting;
 
@@ -500,22 +500,41 @@ namespace BatteryWattTray
             return name;
         }
 
-        private static bool IsRemoteDesktopWindow(IntPtr hWnd)
+        private bool ShouldSuppressWidget()
         {
+            IntPtr hWnd = Native.GetForegroundWindow();
             if (hWnd == IntPtr.Zero) return false;
+            if (_widget != null && _widget.IsHandleCreated && hWnd == _widget.Handle) return false;
+            if (_popup != null && _popup.IsHandleCreated && hWnd == _popup.Handle) return false;
+
             try
             {
+                string cn = "";
                 StringBuilder cls = new StringBuilder(128);
-                if (Native.GetClassName(hWnd, cls, cls.Capacity) > 0)
-                {
-                    string cn = cls.ToString();
-                    if (cn == "TscShellContainerClass" || cn == "IHWindowClass") return true;
-                }
+                if (Native.GetClassName(hWnd, cls, cls.Capacity) > 0) cn = cls.ToString();
+
+                if (cn == "TscShellContainerClass" || cn == "IHWindowClass") return true;
+
                 uint pid;
                 Native.GetWindowThreadProcessId(hWnd, out pid);
                 string pn = ProcessNameOf(pid);
                 if (string.Equals(pn, "mstsc", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(pn, "msrdc", StringComparison.OrdinalIgnoreCase)) return true;
+
+                // Hide while a fullscreen app/game/video covers the widget's monitor.
+                if (cn == "Progman" || cn == "WorkerW" ||
+                    cn == "Shell_TrayWnd" || cn == "Shell_SecondaryTrayWnd") return false;
+
+                if (_widget != null && _widget.Visible && !Native.IsIconic(hWnd) && Native.IsWindowVisible(hWnd))
+                {
+                    Native.RECT r;
+                    if (Native.GetWindowRect(hWnd, out r))
+                    {
+                        Rectangle sb = Screen.FromControl(_widget).Bounds;
+                        if (r.Left <= sb.Left && r.Top <= sb.Top && r.Right >= sb.Right && r.Bottom >= sb.Bottom)
+                            return true;
+                    }
+                }
             }
             catch { }
             return false;
@@ -523,16 +542,16 @@ namespace BatteryWattTray
 
         private void UpdateForegroundGuard()
         {
-            bool rdp = IsRemoteDesktopWindow(Native.GetForegroundWindow());
-            if (rdp != _rdpSuppressed)
+            bool suppress = ShouldSuppressWidget();
+            if (suppress != _suppressed)
             {
-                _rdpSuppressed = rdp;
-                if (rdp && _popup.Visible) _popup.Hide();
-                if (_widget != null) _widget.SetSuppressed(rdp);
+                _suppressed = suppress;
+                if (suppress && _popup.Visible) _popup.Hide();
+                if (_widget != null) _widget.SetSuppressed(suppress);
             }
             // Keep the widget above other topmost windows and make sure its layered surface is alive.
             // Skip while a menu is open so the widget never jumps over its own menu.
-            if (_widget != null && _widget.Visible && !_rdpSuppressed && (_menu == null || !_menu.Visible))
+            if (_widget != null && _widget.Visible && !_suppressed && (_menu == null || !_menu.Visible))
                 _widget.EnsureOnTop();
         }
     }
